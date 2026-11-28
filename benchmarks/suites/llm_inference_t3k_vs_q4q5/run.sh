@@ -70,6 +70,14 @@ if [ "$DRY_RUN" -eq 0 ] && ! command -v llama-cli >/dev/null 2>&1; then
   exit 1
 fi
 
+# Peak-RSS measurement needs GNU time (-f) or BSD/macOS time (-l) at /usr/bin/time.
+if [ "$DRY_RUN" -eq 0 ] \
+  && ! /usr/bin/time -f '%M' true >/dev/null 2>&1 \
+  && ! /usr/bin/time -l true >/dev/null 2>&1; then
+  echo "/usr/bin/time not usable (need GNU time -f or BSD time -l); install it (e.g. apt-get install time) or use --dry-run." >&2
+  exit 1
+fi
+
 mkdir -p "$OUT_DIR"
 
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
