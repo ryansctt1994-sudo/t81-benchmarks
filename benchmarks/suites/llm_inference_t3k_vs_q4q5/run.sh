@@ -70,12 +70,22 @@ if [ "$DRY_RUN" -eq 0 ] && ! command -v llama-cli >/dev/null 2>&1; then
   exit 1
 fi
 
-# Peak-RSS measurement needs GNU time (-f) or BSD/macOS time (-l) at /usr/bin/time.
-if [ "$DRY_RUN" -eq 0 ] \
-  && ! /usr/bin/time -f '%M' true >/dev/null 2>&1 \
-  && ! /usr/bin/time -l true >/dev/null 2>&1; then
-  echo "/usr/bin/time not usable (need GNU time -f or BSD time -l); install it (e.g. apt-get install time) or use --dry-run." >&2
-  exit 1
+# Resolve an external executable because Bash also has a time keyword.
+if [ "$DRY_RUN" -eq 0 ]; then
+  time_bin="$(type -P time || true)"
+  if [ -n "$time_bin" ] && "$time_bin" -f '%M' true >/dev/null 2>&1; then
+    time_args=(-f 'MAXRSS_KB=%M')
+    rss_divisor=1024
+  elif [ -n "$time_bin" ] && "$time_bin" -l true >/dev/null 2>&1; then
+    time_args=(-l)
+    rss_divisor=1024
+    if [ "$(uname -s)" = Darwin ]; then
+      rss_divisor=1048576
+    fi
+  else
+    echo "No usable external time in PATH (need GNU time -f or BSD time -l). Install time or use --dry-run." >&2
+    exit 1
+  fi
 fi
 
 mkdir -p "$OUT_DIR"
@@ -95,11 +105,6 @@ print(round(os.path.getsize('${T3_MODEL}') / (1024**3), 4))
 PY
 )"
 
-format_peak_rss_mb() {
-  # Input is KB (Linux /usr/bin/time -f %M or macOS -l output).
-  awk -v kb="$1" 'BEGIN { printf "%.3f", kb / 1024.0 }'
-}
-
 extract_tps() {
   local log_file="$1"
   local tps
@@ -118,55 +123,34 @@ extract_tps() {
   fi
 }
 
-extract_peak_rss_kb_from_time_log() {
+extract_peak_rss_mb() {
   local log_file="$1"
-  local rss_kb
-
-  # GNU time format if used.
-  rss_kb="$(awk '/^MAXRSS_KB=/ { print $1 }' "$log_file" | tail -n1 | cut -d= -f2)"
-  if [ -n "$rss_kb" ]; then
-    printf '%s\n' "$rss_kb"
-    return 0
+  if [ "${time_args[0]}" = "-f" ]; then
+    awk -F= -v divisor="$rss_divisor" '
+      /^MAXRSS_KB=[0-9]+$/ { rss = $2 }
+      END { if (rss == "") print "null"; else printf "%.3f\n", rss / divisor }
+    ' "$log_file"
+  else
+    awk -v divisor="$rss_divisor" '
+      $1 ~ /^[0-9]+$/ && $2 == "maximum" && $3 == "resident" && $4 == "set" && $5 == "size" { rss = $1 }
+      END { if (rss == "") print "null"; else printf "%.3f\n", rss / divisor }
+    ' "$log_file"
   fi
-
-  # macOS /usr/bin/time -l output: "<num>  maximum resident set size"
-  rss_kb="$(awk '/maximum resident set size/ { print $1 }' "$log_file" | tail -n1)"
-  if [ -n "$rss_kb" ]; then
-    printf '%s\n' "$rss_kb"
-    return 0
-  fi
-
-  printf 'null\n'
 }
 
 run_and_measure_generation() {
   local model_path="$1"
   local log_file="$2"
 
-  : > "$log_file"
-
-  if /usr/bin/time -f 'MAXRSS_KB=%M' true >/dev/null 2>&1; then
-    /usr/bin/time -f 'MAXRSS_KB=%M' \
-      llama-cli -m "$model_path" -p "$PROMPT" -n "$TOKENS" -t "$THREADS" -c "$CTX" --no-warmup \
-      >> "$log_file" 2>&1
-  else
-    /usr/bin/time -l \
-      llama-cli -m "$model_path" -p "$PROMPT" -n "$TOKENS" -t "$THREADS" -c "$CTX" --no-warmup \
-      >> "$log_file" 2>&1
-  fi
+  "$time_bin" "${time_args[@]}" \
+    llama-cli -m "$model_path" -p "$PROMPT" -n "$TOKENS" -t "$THREADS" -c "$CTX" --no-warmup \
+    > "$log_file" 2>&1 || return
 
   local tps
-  local rss_kb
   local rss_mb
 
   tps="$(extract_tps "$log_file")"
-  rss_kb="$(extract_peak_rss_kb_from_time_log "$log_file")"
-
-  if [ "$rss_kb" = "null" ]; then
-    rss_mb="null"
-  else
-    rss_mb="$(format_peak_rss_mb "$rss_kb")"
-  fi
+  rss_mb="$(extract_peak_rss_mb "$log_file")"
 
   printf '%s\t%s\n' "$tps" "$rss_mb"
 }
